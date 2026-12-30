@@ -37,12 +37,17 @@
     </section>
 
     <section id="empty-goals" class="empty-goals" hidden>
-      <p>目標がまだありません。設定から目標を作成してください（最大5個）。</p>
+      <p>目標がまだありません。設定から目標を作成してください。</p>
       <button type="button" class="btn btn-primary" id="btn-create-goal">目標を作成する</button>
     </section>
 
-    <section class="legend" aria-label="目標の番号と記号の説明">
-      <ol class="legend-goals" id="legend-goals"></ol>
+    <section class="legend" aria-label="カレンダーに表示する目標と記号の説明">
+      <div class="legend-head" id="legend-head">
+        <p class="legend-count" id="calendar-count"></p>
+        <button type="button" class="btn btn-small" id="btn-pick">表示する目標を選ぶ</button>
+      </div>
+      <p class="pick-empty" id="pick-empty" hidden>カレンダーに表示する目標が選ばれていません。「表示する目標を選ぶ」から選んでください。記録は消えていません。日付をタップすれば、すべての目標を記録できます。</p>
+      <ul class="legend-goals" id="legend-goals"></ul>
       <p class="legend-symbols">
         <span><span class="mk mk-ok">◯</span>達成</span>
         <span><span class="mk mk-ng">×</span>未達成</span>
@@ -59,9 +64,36 @@
     </div>
 
     <section class="stats" aria-labelledby="stats-title">
-      <h2 class="section-title" id="stats-title">月間達成率</h2>
-      <p class="hint">◯の件数 ÷（◯＋×の件数）。未入力と実施機会なしは数えません。</p>
-      <div class="stats-cards" id="stats-cards"></div>
+      <h2 class="section-title" id="stats-title">達成率</h2>
+      <fieldset class="segmented">
+        <legend class="visually-hidden">集計する期間の種類</legend>
+        <label><input type="radio" name="stats-mode" id="mode-month" value="month" checked><span>月間</span></label>
+        <label><input type="radio" name="stats-mode" id="mode-range" value="range"><span>期間指定</span></label>
+      </fieldset>
+
+      <form id="range-form" class="range-form" novalidate hidden>
+        <div class="range-fields">
+          <div>
+            <label for="range-start">開始日</label>
+            <input type="date" id="range-start" min="1900-01-01">
+          </div>
+          <div>
+            <label for="range-end">終了日</label>
+            <input type="date" id="range-end" min="1900-01-01">
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary" id="btn-range">この期間で集計</button>
+        <p class="form-msg" id="range-msg" role="status"></p>
+      </form>
+
+      <p class="stats-applied" id="stats-applied" aria-live="polite"></p>
+      <p class="hint" id="range-pending" role="status" hidden>入力中の期間はまだ反映していません。「この期間で集計」を押すと切り替わります。</p>
+      <p class="hint">達成率＝◯の件数 ÷（◯＋×の件数）。未入力と実施機会なしは数えません。カレンダーに表示していない目標も集計します。</p>
+      <div class="search-box" id="stats-search-box">
+        <input type="search" id="stats-search" placeholder="目標名で検索" aria-label="達成率の一覧を目標名で検索" autocomplete="off" enterkeyhint="search">
+        <p class="search-msg" id="stats-search-msg" aria-live="polite"></p>
+      </div>
+      <ul class="stats-list" id="stats-list"></ul>
     </section>
 
     <p class="offline-status" id="offline-status" role="status">オフライン準備：確認中…</p>
@@ -73,7 +105,44 @@
       <h2 id="day-dialog-title" class="sheet-title"></h2>
       <button type="button" class="btn" data-close>閉じる</button>
     </div>
-    <div class="sheet-body" id="day-dialog-body"></div>
+    <div class="sheet-tools" id="day-tools">
+      <p class="day-progress" id="day-progress"></p>
+      <div class="search-box" id="day-search-box">
+        <input type="search" id="day-search" placeholder="目標名で検索" aria-label="記録する目標を名前で検索" autocomplete="off" enterkeyhint="search">
+        <p class="search-msg" id="day-search-msg" aria-live="polite"></p>
+      </div>
+    </div>
+    <div class="sheet-body" id="day-dialog-body">
+      <ul class="day-list" id="day-list"></ul>
+      <div id="day-empty" hidden>
+        <p>目標がありません。設定から目標を作成してください。</p>
+        <button type="button" class="btn btn-primary" id="btn-day-settings">設定を開く</button>
+      </div>
+      <p class="save-note" id="day-note">変更は自動で保存されます。名前の部分をタップすると、記録の変更・削除と「実施機会なし」を選べます。</p>
+    </div>
+  </dialog>
+
+  <!-- カレンダーに表示する目標の選択 -->
+  <dialog id="pick-dialog" class="sheet sheet-tall" aria-labelledby="pick-title">
+    <div class="sheet-header">
+      <h2 id="pick-title" class="sheet-title">カレンダーに表示する目標</h2>
+      <button type="button" class="btn" data-close>閉じる</button>
+    </div>
+    <div class="sheet-tools">
+      <p class="day-progress" id="pick-count" aria-live="polite"></p>
+      <div class="search-box" id="pick-search-box">
+        <input type="search" id="pick-search" placeholder="目標名で検索" aria-label="カレンダーに表示する目標を名前で検索" autocomplete="off" enterkeyhint="search">
+        <p class="search-msg" id="pick-search-msg" aria-live="polite"></p>
+      </div>
+    </div>
+    <div class="sheet-body">
+      <ul class="pick-list" id="pick-list"></ul>
+      <div class="btn-row">
+        <button type="button" class="btn btn-small" id="btn-pick-auto">先頭の5件を自動で表示</button>
+        <button type="button" class="btn btn-small" id="btn-pick-clear">すべて外す</button>
+      </div>
+      <p class="hint">見やすくするため、カレンダーに同時に表示できるのは5件までです。登録できる目標の数の制限ではありません。外しても、目標や記録は消えません。</p>
+    </div>
   </dialog>
 
   <!-- 設定 -->
@@ -83,9 +152,12 @@
       <button type="button" class="btn" data-close>閉じる</button>
     </div>
     <div class="sheet-body">
+      <div class="btn-row jump-row">
+        <button type="button" class="btn btn-small" data-jump="backup-title">バックアップへ</button>
+        <button type="button" class="btn btn-small" data-jump="notify-title">通知の設定方法へ</button>
+      </div>
       <section class="settings-section" aria-labelledby="goals-title">
         <h3 id="goals-title">目標の管理 <span id="goal-count" class="muted"></span></h3>
-        <ol class="goal-list" id="goal-list"></ol>
         <form id="add-goal-form" class="add-goal" novalidate>
           <label for="new-goal-name">新しい目標の名前（1〜20文字）</label>
           <div class="row">
@@ -94,11 +166,17 @@
           </div>
           <p class="form-msg" id="add-goal-msg" aria-live="polite"></p>
         </form>
+        <div class="search-box" id="goal-search-box">
+          <input type="search" id="goal-search" placeholder="目標名で検索" aria-label="管理する目標を名前で検索" autocomplete="off" enterkeyhint="search">
+          <p class="search-msg" id="goal-search-msg" aria-live="polite"></p>
+        </div>
+        <p class="hint" id="goal-sort-note" hidden>検索中は「↑」「↓」を使えません。「編集」の中の「順番」なら、全体での位置を指定して移動できます。</p>
+        <ul class="goal-list" id="goal-list"></ul>
         <p class="hint">目標を削除すると、その目標の過去の記録もすべて削除されます。削除の前にバックアップの書き出しをおすすめします。</p>
       </section>
 
       <section class="settings-section" aria-labelledby="backup-title">
-        <h3 id="backup-title">バックアップ</h3>
+        <h3 id="backup-title" tabindex="-1">バックアップ</h3>
         <div class="btn-row">
           <button type="button" class="btn" id="btn-export">バックアップを書き出す（ダウンロード）</button>
           <button type="button" class="btn" id="btn-share" hidden>共有メニューで保存（iPhone向け）</button>
@@ -111,12 +189,13 @@
           <li>サイトデータの削除、端末の故障・機種変更などで記録が失われることがあります。定期的にバックアップを書き出してください。</li>
           <li>Safariで開いた場合とホーム画面のアイコンから開いた場合で、保存場所が共有されるとは限りません。日常の入力はホーム画面のアイコンから行ってください。</li>
           <li>復元は「全件置き換え」です。今ある記録はすべて、読み込んだファイルの内容に置き換わります。</li>
-          <li>旧版（起床・10分前集合の固定版）で書き出したバックアップも読み込めます。</li>
+          <li>以前の版（目標5個まで）と、さらに古い版（起床・10分前集合の固定版）で書き出したバックアップも読み込めます。読み込めるファイルは20MBまでです。</li>
+          <li>バックアップには目標名と記録が入っています。GitHubなど、ほかの人が見られる場所には置かないでください。</li>
         </ul>
       </section>
 
       <section class="settings-section" aria-labelledby="notify-title">
-        <h3 id="notify-title">毎日の記録通知（iPhoneの「リマインダー」を使う）</h3>
+        <h3 id="notify-title" tabindex="-1">毎日の記録通知（iPhoneの「リマインダー」を使う）</h3>
         <p>このアプリは通知を送りません。毎日の通知は、iPhone標準の「リマインダー」アプリで設定してください。</p>
         <ol class="notes">
           <li>「リマインダー」アプリを開き、「新規リマインダー」をタップします。</li>
@@ -130,6 +209,7 @@
       <section class="settings-section" aria-labelledby="about-title">
         <h3 id="about-title">このアプリについて</h3>
         <p id="settings-offline" class="muted"></p>
+        <p id="settings-size" class="muted"></p>
         <p class="muted">記録データを外部に送信することはありません。</p>
       </section>
     </div>
