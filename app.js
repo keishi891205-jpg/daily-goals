@@ -10,10 +10,11 @@
    * 定数
    * ========================================================= */
   var APP_ID = "goal-records";
-  var SCHEMA_VERSION = 1;
-  var MAX_GOALS = 5;
+  var SCHEMA_VERSION = 2;
+  var CALENDAR_MAX = 5;   // カレンダーに同時に表示する目標の数（登録できる数の上限ではない）
+  var SEARCH_MIN = 6;     // 目標がこの数以上のとき検索欄を出す
   var NAME_MAX = 20;
-  var MAX_IMPORT_BYTES = 5 * 1024 * 1024;
+  var MAX_IMPORT_BYTES = 20 * 1024 * 1024;
   var DEFAULT_GOALS = ["起床", "10分前集合"];
   var WEEKDAYS = ["日", "月", "火", "水", "木", "金", "土"];
   var MARK = { ok: "◯", ng: "×", unset: "・", none: "―" };
@@ -21,21 +22,33 @@
 
   // アプリを置いたディレクトリのパス（例: "/goal-records/"）。前後のスラッシュを含む。
   var BASE_PATH = location.pathname.replace(/[^/]*$/, "") || "/";
-  // 新版の保存キー（公開場所ごとに分かれ、旧版とも衝突しない）
-  var STORAGE_KEY = APP_ID + ":" + BASE_PATH + ":data:v" + SCHEMA_VERSION;
-  // 旧版（起床・10分前集合の固定版）の保存キー
+  // 保存キー（公開場所ごとに分かれる）
+  var STORAGE_KEY = APP_ID + ":" + BASE_PATH + ":data:v2";
+  // 以前の版（目標5個まで）の保存キー。読むだけで、書き込み・削除はしない
+  var V1_STORAGE_KEY = APP_ID + ":" + BASE_PATH + ":data:v1";
+  // さらに古い版（起床・10分前集合の固定版）の保存キー。こちらも読むだけ
   var OLD_STORAGE_KEY = "daily-goals:" + BASE_PATH + ":records:v1";
 
   /* =========================================================
    * 状態
    * ========================================================= */
-  var state = emptyData();      // 保存済み（確定済み）のデータ
-  var storageBlocked = null;    // 保存を止める理由（文字列）。null なら保存可能
-  var blockedRaw = null;        // 読めなかった保存データ（そのまま保管）
-  var pendingMigration = null;  // 旧版から変換したデータ（移行確認待ち）
+  var state = null;             // 保存済み（確定済み）のデータ
+  var lastRaw = null;           // 保存領域にあるはずの文字列（別画面での変更を見つけるため）
+  /*
+   * 保存を止めているときの情報。null なら保存できる。
+   * { reason, raw, usable }
+   *   raw    … 読めなかった保存データ（そのまま書き出せるように保管）
+   *   usable … 画面に出ている記録が正しいもので、バックアップを書き出してよいか
+   */
+  var block = null;
+  var pendingMigration = null;  // daily-goals から変換したデータ（移行確認待ち）
   var today = todayStr();
   var viewYear, viewMonth;      // 表示中の年・月（月は1〜12）
   var openDate = null;          // 入力パネルで開いている日付
+  var statsMode = "month";      // 画面で選んでいる集計の種類（実際に集計中の条件は state.settings.stats）
+  var dayExpanded = new Set();  // 入力パネルで詳細を開いている目標ID
+  var goalExpanded = new Set(); // 設定で編集欄を開いている目標ID
+  var renameDrafts = new Map(); // 設定で入力途中の名前
   var dialogStack = [];         // 開いているダイアログ
   var returnFocus = new Map();  // ダイアログを閉じた後に戻すフォーカス
   var toastTimer = null;
@@ -68,10 +81,29 @@
     return el;
   }
 
-  function clone(obj) { return JSON.parse(JSON.stringify(obj)); }
   function charLen(s) { return Array.from(s).length; }
   function hasOwn(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
   function isPlainObject(v) { return v !== null && typeof v === "object" && !Array.isArray(v); }
+
+  // 「__proto__」などの特殊な名前の影響を受けない、空の入れ物
+  function dict(from) { return Object.assign(Object.create(null), from || {}); }
+
+  // 検索用に、全角・半角、大文字・小文字、カタカナ・ひらがなの違いをそろえる
+  function searchKey(text) {
+    return String(text).normalize("NFKC").toLowerCase()
+      .replace(/[\u30a1-\u30f6]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) - 0x60); })
+      .replace(/\s+/g, "");
+  }
+
+  // 文字列が変わったかを調べるための短い目印
+  function fingerprint(text) {
+    var hash = 2166136261;
+    for (var i = 0; i < text.length; i++) {
+      hash ^= text.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return text.length + "-" + (hash >>> 0).toString(16);
+  }
 
   function newId(prefix) {
     var rand;
@@ -113,22 +145,34 @@
   }
 
   /* =========================================================
-   * データ構造
+   * データ構造（version 2）
    *
    * {
-   *   app: "goal-records", version: 1, maxGoals: 5,
-   *   goals: [ { id: "g_xxx", name: "起床" }, ... ],   // 配列の順番 = 表示順
+   *   app: "goal-records", version: 2,
+   *   goals: [ { id: "g_xxx", name: "起床" }, ... ],   // 配列の順番 = 表示順。数の上限はない
    *   records: {
    *     "2026-12-08": {
    *       "g_xxx": { state: "recorded", items: [ { id: "r_xxx", result: "ok" } ] },
    *       "g_yyy": { state: "none" }
    *     }
-   *   }
+   *   },
+   *   settings: {
+   *     calendarGoals: null,        // null = 先頭から最大5件を自動表示。配列 = 選んだ目標のID
+   *     stats: { mode: "month" または "range", start: "YYYY-MM-DD" または null, end: 同左 }
+   *   },
+   *   legacySeen: "..." または null // 最後に確認した version 1 データの目印（内容ではない）
    * }
    * 未入力は「キーが存在しない」ことで表します。
+   *
+   * state は直接書き換えません。draftOf() で作った下書きを変更し、保存に成功したら差し替えます。
+   * 下書きは日付の中身を state と共有しているため、変更は必ず setEntry() で行います。
    * ========================================================= */
+  function defaultSettings() {
+    return { calendarGoals: null, stats: { mode: "month", start: null, end: null } };
+  }
+
   function emptyData() {
-    return { app: APP_ID, version: SCHEMA_VERSION, maxGoals: MAX_GOALS, goals: [], records: {} };
+    return { app: APP_ID, version: SCHEMA_VERSION, goals: [], records: dict(), settings: defaultSettings(), legacySeen: null };
   }
 
   function defaultData() {
@@ -137,21 +181,53 @@
     return d;
   }
 
+  function draftOf(data) {
+    return {
+      app: APP_ID,
+      version: SCHEMA_VERSION,
+      goals: data.goals.map(function (g) { return { id: g.id, name: g.name }; }),
+      records: dict(data.records),
+      settings: JSON.parse(JSON.stringify(data.settings)),
+      legacySeen: data.legacySeen
+    };
+  }
+
   function getEntry(data, date, goalId) {
     var day = data.records[date];
     return day && day[goalId] ? day[goalId] : null; // null = 未入力
   }
 
+  // その日の中身を複製してから変更する（元の state には影響しない）
   function setEntry(data, date, goalId, entry) {
-    if (!entry) {
-      if (data.records[date]) {
-        delete data.records[date][goalId];
-        if (Object.keys(data.records[date]).length === 0) delete data.records[date];
-      }
-      return;
+    var day = dict(data.records[date]);
+    if (entry) day[goalId] = entry;
+    else delete day[goalId];
+    if (Object.keys(day).length === 0) delete data.records[date];
+    else data.records[date] = day;
+  }
+
+  // 壊れた表示設定や削除済みの目標IDを取り除く。設定の不備で記録本体を失敗扱いにはしない
+  function normalizeSettings(raw, goals) {
+    var out = defaultSettings();
+    if (!isPlainObject(raw)) return out;
+    if (Array.isArray(raw.calendarGoals) && goals.length > 0) {
+      var wanted = new Set(raw.calendarGoals);
+      out.calendarGoals = goals.map(function (g) { return g.id; })
+        .filter(function (id) { return wanted.has(id); }).slice(0, CALENDAR_MAX);
     }
-    if (!data.records[date]) data.records[date] = {};
-    data.records[date][goalId] = entry;
+    var st = raw.stats;
+    if (isPlainObject(st) && isValidDateStr(st.start) && isValidDateStr(st.end) && st.start <= st.end) {
+      out.stats.start = st.start;
+      out.stats.end = st.end;
+      if (st.mode === "range") out.stats.mode = "range";
+    }
+    return out;
+  }
+
+  // カレンダーに表示する目標のID（目標の並び順）
+  function calendarGoalIds() {
+    if (state.settings.calendarGoals) return state.settings.calendarGoals;
+    return state.goals.slice(0, CALENDAR_MAX).map(function (g) { return g.id; });
   }
 
   /* ---------- 目標名の検証 ---------- */
@@ -165,35 +241,43 @@
     return { name: name };
   }
 
-  /* ---------- 新版データの検証（読み込み・復元で共通） ---------- */
+  /* ---------- データの検証（保存データの読み込み・バックアップの復元で共通） ----------
+   * version 1 と version 2 の両方を受け付け、必ず version 2 の形で返す。
+   * version 1 の maxGoals は引き継がない。
+   */
   var ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+  // 「constructor」「__proto__」など、JavaScript が特別扱いする名前は識別子として認めない
+  function isValidId(id) { return typeof id === "string" && ID_RE.test(id) && !(id in Object.prototype); }
 
   function validateData(obj) {
     function fail(msg) { return { ok: false, error: msg }; }
     if (!isPlainObject(obj)) return fail("データの形式が正しくありません。");
     if (obj.app !== APP_ID) return fail("このアプリのデータではありません。");
-    if (obj.version !== SCHEMA_VERSION) return fail("対応していないバージョンのデータです（version: " + String(obj.version) + "）。");
-    if (hasOwn(obj, "maxGoals") && obj.maxGoals !== MAX_GOALS) return fail("最大目標数が正しくありません。");
+    if (obj.version !== 1 && obj.version !== SCHEMA_VERSION) {
+      return fail("対応していないバージョンのデータです（version: " + String(obj.version) + "）。");
+    }
     if (!Array.isArray(obj.goals)) return fail("目標の一覧がありません。");
-    if (obj.goals.length > MAX_GOALS) return fail("目標が" + MAX_GOALS + "個を超えています。");
 
     var goalIds = new Set();
+    var goalNames = new Set();
     var goals = [];
     for (var i = 0; i < obj.goals.length; i++) {
       var g = obj.goals[i];
       if (!isPlainObject(g)) return fail("目標" + (i + 1) + "の形式が正しくありません。");
-      if (typeof g.id !== "string" || !ID_RE.test(g.id)) return fail("目標" + (i + 1) + "の識別子が正しくありません。");
+      if (!isValidId(g.id)) return fail("目標" + (i + 1) + "の識別子が正しくありません。");
       if (goalIds.has(g.id)) return fail("目標の識別子が重複しています。");
       if (typeof g.name !== "string") return fail("目標" + (i + 1) + "の名前が正しくありません。");
-      var chk = checkGoalName(g.name, goals, null);
+      var chk = checkGoalName(g.name, [], null);
+      if (goalNames.has(g.name)) return fail("目標名「" + g.name + "」が重複しています。");
       if (chk.error || chk.name !== g.name) return fail("目標" + (i + 1) + "の名前が正しくありません：" + (chk.error || "前後に空白があります。"));
       goalIds.add(g.id);
+      goalNames.add(g.name);
       goals.push({ id: g.id, name: g.name });
     }
 
     if (!isPlainObject(obj.records)) return fail("記録の形式が正しくありません。");
     var itemIds = new Set();
-    var records = {};
+    var records = dict();
     var dates = Object.keys(obj.records);
     for (var di = 0; di < dates.length; di++) {
       var date = dates[di];
@@ -202,7 +286,7 @@
       if (!isPlainObject(day)) return fail(date + " の記録の形式が正しくありません。");
       var gids = Object.keys(day);
       if (gids.length === 0) continue; // 空の日は無視
-      records[date] = {};
+      records[date] = dict();
       for (var gi = 0; gi < gids.length; gi++) {
         var gid = gids[gi];
         if (!goalIds.has(gid)) return fail(date + " に存在しない目標の記録があります。");
@@ -219,7 +303,7 @@
           for (var k = 0; k < e.items.length; k++) {
             var it = e.items[k];
             if (!isPlainObject(it)) return fail(date + " の記録の形式が正しくありません。");
-            if (typeof it.id !== "string" || !ID_RE.test(it.id)) return fail(date + " の記録の識別子が正しくありません。");
+            if (!isValidId(it.id)) return fail(date + " の記録の識別子が正しくありません。");
             if (itemIds.has(it.id)) return fail("記録の識別子が重複しています。");
             if (it.result !== "ok" && it.result !== "ng") return fail(date + " の記録の値が正しくありません。");
             itemIds.add(it.id);
@@ -234,10 +318,12 @@
     var data = emptyData();
     data.goals = goals;
     data.records = records;
+    data.settings = normalizeSettings(obj.settings, goals);
+    if (typeof obj.legacySeen === "string" && /^[0-9a-f-]{1,40}$/.test(obj.legacySeen)) data.legacySeen = obj.legacySeen;
     return { ok: true, data: data };
   }
 
-  /* ---------- 旧版データの検証と変換 ---------- */
+  /* ---------- さらに古い版（daily-goals）の検証と変換 ---------- */
   function convertOldData(obj) {
     function fail(msg) { return { ok: false, error: "旧版データ：" + msg }; }
     if (!isPlainObject(obj) || obj.app !== "daily-goals") return fail("形式が正しくありません。");
@@ -300,41 +386,109 @@
   /* =========================================================
    * 保存
    * ========================================================= */
+  function readRaw(key) { return localStorage.getItem(key); }
+
+  // 書き込めたことを読み直して確かめる。失敗したら例外になり、呼び出し側は state を変えない
   function writeStorage(data) {
     var json = JSON.stringify(data);
     localStorage.setItem(STORAGE_KEY, json);
-    // 書き込めたかを読み直して確かめる
-    if (localStorage.getItem(STORAGE_KEY) !== json) throw new Error("保存内容を確認できませんでした。");
+    if (readRaw(STORAGE_KEY) !== json) throw new Error("保存内容を確認できませんでした。");
+    lastRaw = json;
   }
 
   /*
-   * 変更の確定。mutate は複製したデータを書き換える関数。
-   * 保存に成功したときだけ state を更新し「保存しました」を表示する。
+   * 別のタブなどで保存データが変わっていたら、上書きせずに最新の内容を読み込む。
+   * 変わっていれば true。
+   * 確認してから書き込むまでのわずかな間の変更までは防げません（localStorage の限界）。
+   */
+  function syncIfChanged() {
+    var raw = readRaw(STORAGE_KEY);
+    if (raw === lastRaw) return false;
+    lastRaw = raw;
+    if (raw === null) {
+      setBlock({ reason: "保存データが見つかりません", raw: null, usable: true });
+      return true;
+    }
+    var v = parseAndValidate(raw);
+    if (v.ok) {
+      state = v.data;
+      pendingMigration = null;
+      clearBlock();
+      statsMode = state.settings.stats.mode;
+      fillRangeForm();
+    } else {
+      setBlock({ reason: "保存データを読み込めませんでした", detail: v.error, raw: raw, usable: true });
+    }
+    renderAll();
+    return true;
+  }
+
+  function parseAndValidate(raw) {
+    var parsed;
+    try { parsed = JSON.parse(raw); } catch (e) { return { ok: false, error: "JSONとして読み込めません。" }; }
+    return validateData(parsed);
+  }
+
+  /*
+   * 変更の確定。mutate は下書きを書き換える関数。
+   * 保存に成功したときだけ state を差し替え「保存しました」を表示する。
    */
   function commit(mutate, okMessage) {
-    if (storageBlocked) {
-      showToast("保存を停止中のため変更できません：" + storageBlocked, true);
-      return false;
-    }
-    var next = clone(state);
-    if (mutate(next) === false) return false;
-    var v = validateData(next);
-    if (!v.ok) {
-      showToast("内部エラーのため保存しませんでした：" + v.error, true);
-      renderAll();
+    if (pendingMigration) { askMigration(); return false; }
+    if (block) {
+      showToast("保存を停止中のため変更できません：" + block.reason, true);
       return false;
     }
     try {
+      if (syncIfChanged()) {
+        showToast(block
+          ? "保存データが変わっていたため、保存を停止しました。画面上部の案内を確認してください。"
+          : "別の画面で記録が変更されていたため、最新の内容を読み込みました。今の操作は保存していません。もう一度操作してください。", true);
+        return false;
+      }
+      var next = draftOf(state);
+      if (mutate(next) === false) return false;
+      var v = validateData(next);
+      if (!v.ok) {
+        showToast("内部エラーのため保存しませんでした：" + v.error, true);
+        return false;
+      }
       writeStorage(v.data);
+      state = v.data;
     } catch (err) {
-      showToast("保存に失敗しました。変更は保存されていません。（" + errorText(err) + "）", true);
       renderAll(); // 保存前の状態のまま表示する
+      showToast("保存に失敗しました。変更は保存されていません。（" + errorText(err) + "）", true);
       return false;
     }
-    state = v.data;
     renderAll();
     showToast(okMessage || "保存しました");
     return true;
+  }
+
+  /*
+   * 全体の置き換え（復元・初期化・移行）。成功したら true。
+   * 失敗したときは message に理由を入れて返す。
+   */
+  function replaceAll(data) {
+    try {
+      if (readRaw(STORAGE_KEY) !== lastRaw) {
+        syncIfChanged();
+        return { ok: false, message: "確認中に別の画面で保存データが変わったため、中止しました。内容を確かめて、もう一度操作してください。" };
+      }
+      var next = draftOf(data);
+      next.legacySeen = currentLegacyMark();
+      writeStorage(next);
+      state = next;
+    } catch (err) {
+      return { ok: false, message: "保存に失敗しました（" + errorText(err) + "）。保存済みのデータは変更していません。" };
+    }
+    pendingMigration = null;
+    clearBlock();
+    removeBanner("legacy");
+    statsMode = state.settings.stats.mode;
+    fillRangeForm();
+    renderAll();
+    return { ok: true };
   }
 
   function errorText(err) {
@@ -342,46 +496,48 @@
     return (err && err.message) ? err.message : String(err);
   }
 
+  /* ---------- 起動時の読み込み ----------
+   * 順番：version 2 → version 1（自動で変換） → daily-goals（確認してから変換） → 新規
+   * 見つかったデータが読めないときは、次の候補へ進まず保存を止める。
+   */
   function loadInitial() {
-    var raw;
+    var raw, v1Raw, oldRaw;
     try {
-      raw = localStorage.getItem(STORAGE_KEY);
+      raw = readRaw(STORAGE_KEY);
+      v1Raw = readRaw(V1_STORAGE_KEY);
+      oldRaw = readRaw(OLD_STORAGE_KEY);
     } catch (err) {
-      storageBlocked = "この環境では端末内に保存できません（" + errorText(err) + "）";
       state = defaultData();
-      addBanner("error", [h("p", { text: storageBlocked + "。この画面での変更は保存されません。" })]);
+      setBlock({ reason: "この環境では端末内に保存できません", detail: errorText(err), raw: null, usable: false, unavailable: true });
       return;
     }
+    lastRaw = raw;
 
     if (raw !== null) {
-      var parsed = null;
-      try { parsed = JSON.parse(raw); } catch (e) { parsed = undefined; }
-      var v = parsed === undefined ? { ok: false, error: "JSONとして読み込めません。" } : validateData(parsed);
-      if (v.ok) {
-        state = v.data;
-      } else {
-        // 壊れていても自動で上書き・削除しない
-        storageBlocked = "保存データを読み込めませんでした";
-        blockedRaw = raw;
-        state = emptyData();
-        showBlockedBanner(v.error);
-      }
+      var v = parseAndValidate(raw);
+      if (v.ok) { state = v.data; return; }
+      setBlock({ reason: "保存データを読み込めませんでした", detail: v.error, raw: raw, usable: false });
       return;
     }
 
-    // 新版データがない場合：旧版データを探す
-    var oldRaw = null;
-    try { oldRaw = localStorage.getItem(OLD_STORAGE_KEY); } catch (e) { oldRaw = null; }
+    if (v1Raw !== null) {
+      var v1 = parseAndValidate(v1Raw);
+      if (v1.ok) { migrateV1(v1.data, v1Raw); return; }
+      setBlock({ reason: "以前の版の保存データを読み込めませんでした", detail: v1.error, raw: v1Raw, usable: false, legacy: true });
+      return;
+    }
+
     if (oldRaw !== null) {
-      var oldParsed;
-      try { oldParsed = JSON.parse(oldRaw); } catch (e) { oldParsed = null; }
-      var conv = convertOldData(oldParsed);
+      var parsed;
+      try { parsed = JSON.parse(oldRaw); } catch (e) { parsed = null; }
+      var conv = convertOldData(parsed);
       if (conv.ok) {
         pendingMigration = conv.data;
         state = conv.data; // 確認が済むまで保存はしない
         return;
       }
-      addBanner("error", [h("p", { text: "旧版の記録が見つかりましたが、内容を読み込めませんでした（" + conv.error + "）。旧版の記録は変更していません。" })]);
+      setBlock({ reason: "旧版の保存データを読み込めませんでした", detail: conv.error, raw: oldRaw, usable: false, legacy: true });
+      return;
     }
 
     // 完全な新規利用：初期目標を用意して保存（以後、全削除しても復活しない）
@@ -389,52 +545,123 @@
     try {
       writeStorage(state);
     } catch (err) {
-      addBanner("error", [h("p", { text: "初期データを保存できませんでした（" + errorText(err) + "）。記録が保存されない可能性があります。" })]);
+      setBlock({ reason: "初期データを保存できませんでした", detail: errorText(err), raw: null, usable: true });
     }
   }
 
-  function showBlockedBanner(reason) {
-    addBanner("error", [
-      h("p", { text: "保存データを読み込めませんでした（" + reason + "）。データは削除・上書きしていません。安全のため保存を停止しています。" }),
-      h("p", { text: "「保存データをそのまま書き出す」で中身を保管したうえで、バックアップから復元するか、初期化してください。" }),
+  // version 1 → version 2。元の version 1 のデータには触れない
+  function migrateV1(data, v1Raw) {
+    data.legacySeen = fingerprint(v1Raw);
+    state = data;
+    try {
+      writeStorage(data);
+    } catch (err) {
+      setBlock({ reason: "新しい形式での保存に失敗しました", detail: errorText(err) + "。以前の記録はそのまま残っています", raw: null, usable: true });
+      return;
+    }
+    var items = 0;
+    Object.keys(data.records).forEach(function (date) {
+      Object.keys(data.records[date]).forEach(function (gid) {
+        var e = data.records[date][gid];
+        if (e.state === "recorded") items += e.items.length;
+      });
+    });
+    addBanner("info", [
+      h("p", { text: "これまでの記録を新しい形式に引き継ぎました（目標 " + data.goals.length + " 個、記録のある日 " + Object.keys(data.records).length + " 日、◯× " + items + " 件）。以前のデータも端末内に残しています。" }),
       h("div", { class: "btn-row" }, [
-        h("button", { type: "button", class: "btn", text: "保存データをそのまま書き出す", onclick: exportRaw }),
-        h("button", { type: "button", class: "btn", text: "バックアップから復元", onclick: function () { $("import-file").click(); } }),
-        h("button", { type: "button", class: "btn btn-danger", text: "初期化して新しく始める", onclick: resetBlocked })
+        h("button", { type: "button", class: "btn", text: "閉じる", onclick: function () { removeBanner("migrated"); } })
       ])
-    ], "blocked");
+    ], "migrated");
+  }
+
+  /* ---------- 移行後に、古い画面が version 1 へ書き込んでいないか ---------- */
+  function currentLegacyMark() {
+    var raw = readRaw(V1_STORAGE_KEY);
+    return raw === null ? null : fingerprint(raw);
+  }
+
+  function checkLegacy() {
+    if (block || pendingMigration) return;
+    var mark;
+    try { mark = currentLegacyMark(); } catch (e) { return; }
+    if (mark === null || mark === state.legacySeen) { removeBanner("legacy"); return; }
+    if (document.querySelector('#banners [data-key="legacy"]')) return;
+    addBanner("error", [
+      h("p", { text: "引き継ぎのあとに、以前の版の画面で記録が変更されたようです。その変更は、今の画面には入っていません。" }),
+      h("p", { text: "ほかに開いているこのアプリの画面があれば閉じてください。以前の版のデータを書き出して内容を確かめ、足りない記録があれば入力し直してください。" }),
+      h("div", { class: "btn-row" }, [
+        h("button", { type: "button", class: "btn", text: "以前の版のデータを書き出す", onclick: function () {
+          downloadText(readRaw(V1_STORAGE_KEY) || "", APP_ID + "-raw-v1-" + today + ".txt", "text/plain");
+        } }),
+        h("button", { type: "button", class: "btn", text: "確認したので閉じる", onclick: function () {
+          if (commit(function (d) { d.legacySeen = currentLegacyMark(); }, "確認済みにしました")) removeBanner("legacy");
+        } })
+      ])
+    ], "legacy");
+  }
+
+  /* ---------- 保存を止めているときの案内 ---------- */
+  function clearBlock() {
+    block = null;
+    removeBanner("blocked");
+  }
+
+  function setBlock(info) {
+    block = info;
+    if (!info.usable && !info.unavailable) state = emptyData();
+    removeBanner("blocked");
+    var lines = [info.reason + (info.detail ? "（" + info.detail + "）" : "") + "。"];
+    var buttons = [];
+    function add(text, fn, danger) {
+      buttons.push(h("button", { type: "button", class: "btn" + (danger ? " btn-danger" : ""), text: text, onclick: fn }));
+    }
+    if (info.unavailable) {
+      lines.push("この画面での変更は保存されません。");
+    } else if (info.raw !== null) {
+      lines.push("データは削除・上書きしていません。安全のため保存を停止しています。");
+      lines.push("「保存データをそのまま書き出す」で中身を保管したうえで、バックアップから復元するか、初期化してください。");
+      add("保存データをそのまま書き出す", exportRaw);
+      if (info.usable) add("画面の内容をバックアップ", exportBackup);
+      add("バックアップから復元", function () { $("import-file").click(); });
+      add("初期化して新しく始める", resetBlocked, true);
+    } else {
+      lines.push("安全のため保存を停止しています。画面の内容はまだ保存されていません。");
+      add("画面の内容をバックアップ", exportBackup);
+      add("もう一度保存する", function () {
+        var res = replaceAll(state);
+        showToast(res.ok ? "保存しました" : res.message, !res.ok);
+      });
+    }
+    var children = lines.map(function (t) { return h("p", { text: t }); });
+    if (buttons.length) children.push(h("div", { class: "btn-row" }, buttons));
+    addBanner("error", children, "blocked");
   }
 
   function exportRaw() {
-    if (blockedRaw === null) return;
-    downloadText(blockedRaw, APP_ID + "-raw-" + today + ".txt", "text/plain");
+    if (!block || block.raw === null) return;
+    downloadText(block.raw, APP_ID + "-raw-" + today + ".txt", "text/plain");
   }
 
   function resetBlocked() {
+    var legacy = block && block.legacy;
     confirmDialog({
       title: "初期化しますか？",
-      lines: ["読み込めなかった保存データを消して、空の状態から始めます。", "元に戻せません。先に「保存データをそのまま書き出す」で保管することをおすすめします。"],
+      lines: [
+        legacy
+          ? "以前の版のデータは残したまま、新しい版を空の状態から始めます。"
+          : "読み込めなかった保存データを消して、空の状態から始めます。元に戻せません。",
+        "先に「保存データをそのまま書き出す」で保管することをおすすめします。"
+      ],
       okLabel: "初期化する",
       danger: true
     }).then(function (yes) {
       if (!yes) return;
-      var data = emptyData();
-      try {
-        writeStorage(data);
-      } catch (err) {
-        showToast("初期化に失敗しました（" + errorText(err) + "）", true);
-        return;
-      }
-      state = data;
-      storageBlocked = null;
-      blockedRaw = null;
-      removeBanner("blocked");
-      renderAll();
-      showToast("初期化しました。設定から目標を作成してください。");
+      var res = replaceAll(emptyData());
+      showToast(res.ok ? "初期化しました。設定から目標を作成してください。" : res.message, !res.ok);
     });
   }
 
-  /* ---------- 旧版からの移行 ---------- */
+  /* ---------- daily-goals からの移行 ---------- */
   function askMigration() {
     var data = pendingMigration;
     var dayCount = Object.keys(data.records).length;
@@ -450,20 +677,12 @@
       danger: false,
       mandatory: true
     }).then(function (yes) {
-      var next = yes ? pendingMigration : defaultData();
-      try {
-        writeStorage(next);
-      } catch (err) {
-        showToast("保存に失敗しました（" + errorText(err) + "）。次回起動時にもう一度確認します。", true);
-        state = next;
-        pendingMigration = null;
-        storageBlocked = "保存に失敗しました";
-        renderAll();
+      if (!pendingMigration) return; // 確認中に別の画面で移行が済んだ
+      var res = replaceAll(yes ? data : defaultData());
+      if (!res.ok) {
+        showToast(res.message + "次回起動時にもう一度確認します。", true);
         return;
       }
-      state = next;
-      pendingMigration = null;
-      renderAll();
       showToast(yes ? "旧版の記録を移行しました" : "新しく始めました（旧版の記録は残っています）");
     });
   }
@@ -471,10 +690,16 @@
   /* =========================================================
    * バックアップ
    * ========================================================= */
+  // 目標や記録が多いと整形済みJSONは数倍の大きさになるため、改行や字下げを入れずに書き出す
   function backupJson() {
-    var out = clone(state);
-    out.exportedAt = new Date().toISOString();
-    return JSON.stringify(out, null, 2);
+    return JSON.stringify({
+      app: APP_ID,
+      version: SCHEMA_VERSION,
+      exportedAt: new Date().toISOString(),
+      goals: state.goals,
+      records: state.records,
+      settings: state.settings
+    });
   }
   function backupFileName() { return APP_ID + "-backup-" + today + ".json"; }
 
@@ -489,8 +714,8 @@
   }
 
   function exportBackup() {
-    if (storageBlocked && blockedRaw !== null) {
-      setMsg("backup-msg", "保存データを読み込めていないため、バナーの「保存データをそのまま書き出す」を使ってください。", true);
+    if (block && !block.usable) {
+      setMsg("backup-msg", "正しい記録を読み込めていないため、バックアップを書き出せません。画面上部の案内を確認してください。", true);
       return;
     }
     downloadText(backupJson(), backupFileName(), "application/json");
@@ -505,11 +730,15 @@
 
   function canShareFiles() {
     if (!navigator.share || !navigator.canShare) return false;
-    var f = shareFileOf();
-    try { return !!f && navigator.canShare({ files: [f] }); } catch (e) { return false; }
+    // 共有できるかの確認だけなので、記録ではなく小さな見本ファイルを使う
+    try {
+      var f = new File(["{}"], backupFileName(), { type: "application/json" });
+      return navigator.canShare({ files: [f] });
+    } catch (e) { return false; }
   }
 
   function shareBackup() {
+    if (block && !block.usable) { exportBackup(); return; }
     var f = shareFileOf();
     if (!f) return;
     navigator.share({ files: [f], title: "目標達成記録のバックアップ" }).then(function () {
@@ -523,7 +752,7 @@
   function importFile(file) {
     if (!file) return;
     if (file.size > MAX_IMPORT_BYTES) {
-      setMsg("backup-msg", "ファイルが大きすぎます。バックアップファイルを選んでください。", true);
+      setMsg("backup-msg", "ファイルが大きすぎます（20MBまで）。バックアップファイルを選んでください。データは変更していません。", true);
       return;
     }
     var reader = new FileReader();
@@ -536,38 +765,38 @@
         return;
       }
       var res, kind;
-      if (isPlainObject(obj) && obj.app === "daily-goals") { res = convertOldData(obj); kind = "旧版のバックアップ"; }
-      else { res = validateData(obj); kind = "バックアップ"; }
+      if (isPlainObject(obj) && obj.app === "daily-goals") { res = convertOldData(obj); kind = "固定2目標版のバックアップ"; }
+      else { res = validateData(obj); kind = isPlainObject(obj) && obj.version === 1 ? "以前の版のバックアップ" : "バックアップ"; }
       if (!res.ok) {
         setMsg("backup-msg", "このファイルは復元できません：" + res.error + " データは変更していません。", true);
         return;
       }
       var data = res.data;
       var dayCount = Object.keys(data.records).length;
-      var names = data.goals.map(function (g) { return g.name; }).join("、") || "（なし）";
+      var names = data.goals.slice(0, 10).map(function (g) { return g.name; }).join("、") || "（なし）";
+      if (data.goals.length > 10) names += " ほか" + (data.goals.length - 10) + "個";
+      // 終了日が未来の期間は、この端末では指定できないため引き継がない
+      var st = data.settings.stats;
+      if (st.end !== null && isFuture(st.end)) data.settings.stats = defaultSettings().stats;
       confirmDialog({
         title: "バックアップから復元しますか？",
         lines: [
           "ファイル：" + file.name + "（" + kind + "）",
           "目標 " + data.goals.length + " 個：" + names,
           "記録のある日：" + dayCount + " 日",
-          "現在の目標と記録はすべて、このファイルの内容に置き換わります。元に戻せません。"
+          "現在の目標・記録・表示設定はすべて、このファイルの内容に置き換わります（全件置き換え）。元に戻せません。",
+          block && block.raw !== null ? "読み込めなかった保存データも置き換わります。先に「保存データをそのまま書き出す」で保管してください。" : null
         ],
         okLabel: "置き換えて復元",
         danger: true
       }).then(function (yes) {
         if (!yes) { setMsg("backup-msg", "復元を中止しました。データは変更していません。", false); return; }
-        try {
-          writeStorage(data);
-        } catch (err) {
-          setMsg("backup-msg", "保存に失敗したため復元できませんでした（" + errorText(err) + "）。", true);
-          showToast("復元に失敗しました。データは変更されていません。", true);
+        var done = replaceAll(data);
+        if (!done.ok) {
+          setMsg("backup-msg", "復元できませんでした。" + done.message, true);
+          showToast("復元できませんでした。" + done.message, true);
           return;
         }
-        state = data;
-        if (storageBlocked && blockedRaw !== null) { storageBlocked = null; blockedRaw = null; removeBanner("blocked"); }
-        pendingMigration = null;
-        renderAll();
         setMsg("backup-msg", "復元しました。", false);
         showToast("復元しました");
       });
@@ -577,14 +806,14 @@
 
   /* =========================================================
    * 記録の操作
+   * どれも、今ある記録を直接書き換えず、新しい中身を作って setEntry() で差し替える。
    * ========================================================= */
   function addItem(date, goalId, result) {
     if (isFuture(date)) return;
     commit(function (d) {
       var e = getEntry(d, date, goalId);
       var items = (e && e.state === "recorded") ? e.items : []; // 実施機会なし → 記録済みに切り替え
-      items.push({ id: newId("r"), result: result });
-      setEntry(d, date, goalId, { state: "recorded", items: items });
+      setEntry(d, date, goalId, { state: "recorded", items: items.concat([{ id: newId("r"), result: result }]) });
     });
   }
 
@@ -592,10 +821,13 @@
     if (isFuture(date)) return;
     commit(function (d) {
       var e = getEntry(d, date, goalId);
-      if (!e || e.state !== "recorded") return false;
-      var it = e.items.find(function (x) { return x.id === itemId; });
-      if (!it) return false;
-      it.result = it.result === "ok" ? "ng" : "ok";
+      if (!e || e.state !== "recorded" || !e.items.some(function (x) { return x.id === itemId; })) return false;
+      setEntry(d, date, goalId, {
+        state: "recorded",
+        items: e.items.map(function (x) {
+          return x.id === itemId ? { id: x.id, result: x.result === "ok" ? "ng" : "ok" } : x;
+        })
+      });
     });
   }
 
@@ -604,8 +836,8 @@
     commit(function (d) {
       var e = getEntry(d, date, goalId);
       if (!e || e.state !== "recorded") return false;
-      e.items = e.items.filter(function (x) { return x.id !== itemId; });
-      setEntry(d, date, goalId, e.items.length ? e : null); // 最後の1件なら未入力に戻す
+      var items = e.items.filter(function (x) { return x.id !== itemId; });
+      setEntry(d, date, goalId, items.length ? { state: "recorded", items: items } : null); // 最後の1件なら未入力に戻す
     });
   }
 
@@ -654,45 +886,52 @@
    * 目標の操作
    * ========================================================= */
   function addGoal(rawName) {
-    if (state.goals.length >= MAX_GOALS) {
-      setMsg("add-goal-msg", "目標は最大" + MAX_GOALS + "個です。追加するには既存の目標を削除してください。", true);
-      return false;
-    }
     var chk = checkGoalName(rawName, state.goals, null);
     if (chk.error) { setMsg("add-goal-msg", chk.error, true); return false; }
-    var ok = commit(function (d) { d.goals.push({ id: newId("g"), name: chk.name }); }, "「" + chk.name + "」を追加しました");
+    var id = newId("g");
+    var ok = commit(function (d) { d.goals.push({ id: id, name: chk.name }); }, "「" + chk.name + "」を追加しました");
     if (ok) {
-      var fullNow = state.goals.length >= MAX_GOALS;
-      setMsg("add-goal-msg", "「" + chk.name + "」を追加しました。" + (fullNow ? "目標は最大" + MAX_GOALS + "個に達したため、これ以上は追加できません。" : ""), false);
+      var hiddenNote = calendarGoalIds().indexOf(id) < 0 ? "カレンダーには出ていませんが、記録と集計はできます。" : "";
+      setMsg("add-goal-msg", "「" + chk.name + "」を追加しました。" + hiddenNote, false);
+    } else {
+      setMsg("add-goal-msg", "追加できませんでした。", true);
     }
     return ok;
   }
 
-  function renameGoal(goalId, rawName, msgEl) {
+  function renameGoal(goalId, rawName) {
     var g = state.goals.find(function (x) { return x.id === goalId; });
     if (!g) return;
     var chk = checkGoalName(rawName, state.goals, goalId);
-    if (chk.error) { msgEl.textContent = chk.error; msgEl.className = "form-msg error"; return; }
-    if (chk.name === g.name) { msgEl.textContent = "名前は変わっていません。"; msgEl.className = "form-msg"; return; }
+    if (chk.error) { setRowMsg(goalId, chk.error, "error"); return; }
+    if (chk.name === g.name) { setRowMsg(goalId, "名前は変わっていません。", ""); return; }
     var oldName = g.name;
     if (commit(function (d) { d.goals.find(function (x) { return x.id === goalId; }).name = chk.name; }, "名前を変更しました")) {
-      focusSettingsKey("rename-" + goalId, "「" + oldName + "」を「" + chk.name + "」に変更しました。");
+      renameDrafts.delete(goalId);
+      delete drawn.goals; // 入力欄を、前後の空白を除いた保存後の名前に合わせる
+      renderSettings();
+      focusSettingsKey("rename-" + goalId);
+      setRowMsg(goalId, "「" + oldName + "」を「" + chk.name + "」に変更しました。", "ok");
     }
   }
 
-  function moveGoal(goalId, delta) {
+  // 全体の並び順での位置（0が先頭）へ移動する。ほかの目標どうしの順番は変わらない
+  function moveGoalTo(goalId, to, focusKey) {
     var idx = state.goals.findIndex(function (x) { return x.id === goalId; });
-    var to = idx + delta;
-    if (idx < 0 || to < 0 || to >= state.goals.length) return;
+    if (idx < 0 || to < 0 || to >= state.goals.length || to === idx) return;
     if (commit(function (d) {
       var g = d.goals.splice(idx, 1)[0];
       d.goals.splice(to, 0, g);
-    }, "並び順を変更しました")) {
-      var key = (delta < 0 ? "up-" : "down-") + goalId;
-      var el = document.querySelector('#goal-list [data-key="' + key + '"]');
-      if (el && el.disabled) key = (delta < 0 ? "down-" : "up-") + goalId;
-      focusSettingsKey(key);
-    }
+    }, (to + 1) + "番目へ移動しました")) focusSettingsKey(focusKey);
+  }
+
+  function moveGoal(goalId, delta) {
+    var to = state.goals.findIndex(function (x) { return x.id === goalId; }) + delta;
+    var key = (delta < 0 ? "up-" : "down-") + goalId;
+    // 端に着いて押せなくなるときは、反対向きのボタンへフォーカスを移す
+    if (to === 0) key = "down-" + goalId;
+    if (to === state.goals.length - 1) key = "up-" + goalId;
+    moveGoalTo(goalId, to, key);
   }
 
   function countGoalRecords(goalId) {
@@ -709,12 +948,13 @@
   function deleteGoal(goalId) {
     var g = state.goals.find(function (x) { return x.id === goalId; });
     if (!g) return;
+    var index = state.goals.indexOf(g);
     var c = countGoalRecords(goalId);
     confirmDialog({
       title: "目標「" + g.name + "」を削除しますか？",
       lines: [
         "この目標の過去の記録もすべて削除されます（" + c.days + " 日分、◯×は " + c.items + " 件）。元に戻せません。",
-        "ほかの目標の記録は変わりません。",
+        "ほかの目標の記録は変わりません。カレンダーから外したいだけなら、削除せずに「表示する目標を選ぶ」を使ってください。",
         "心配な場合は、キャンセルして先に「バックアップを書き出す」を行ってください。"
       ],
       okLabel: "記録ごと削除",
@@ -727,15 +967,116 @@
         Object.keys(d.records).forEach(function (date) { setEntry(d, date, goalId, null); });
       }, "「" + name + "」を削除しました")) {
         setMsg("add-goal-msg", "「" + name + "」と、その記録を削除しました。", false);
-        var first = document.querySelector("#goal-list input");
-        (first || $("new-goal-name")).focus();
+        renameDrafts.delete(goalId);
+        goalExpanded.delete(goalId);
+        var near = document.querySelectorAll("#goal-list .goal-row:not([hidden]) .btn-edit");
+        (near[Math.min(index, near.length - 1)] || $("settings-dialog").querySelector("[data-close]")).focus();
       }
     });
+  }
+
+  /* ---------- カレンダーに表示する目標 ---------- */
+  function setCalendarGoals(ids, message) {
+    return commit(function (d) { d.settings.calendarGoals = ids; }, message);
+  }
+
+  function togglePick(goalId, on) {
+    var ids = calendarGoalIds().filter(function (id) { return id !== goalId; });
+    if (on) {
+      if (ids.length >= CALENDAR_MAX) return;
+      ids.push(goalId);
+    }
+    setCalendarGoals(ids, on ? "カレンダーに表示します" : "カレンダーから外しました（記録は残っています）");
+  }
+
+  /* ---------- 集計する期間 ---------- */
+  function chooseStatsMode(mode) {
+    var cur = state.settings.stats;
+    statsMode = mode;
+    setMsg("range-msg", "", false);
+    if (mode === "month" && cur.mode !== "month") {
+      if (!commit(function (d) { d.settings.stats.mode = "month"; }, "月間の集計に切り替えました")) statsMode = state.settings.stats.mode;
+    } else if (mode === "range" && cur.mode !== "range" && cur.start) {
+      // 前に使った期間があれば、それで集計する
+      fillRangeForm();
+      if (!commit(function (d) { d.settings.stats.mode = "range"; }, "前回の期間で集計します")) statsMode = state.settings.stats.mode;
+    }
+    renderStats();
+  }
+
+  function checkRange(startEl, endEl) {
+    function one(el, label) {
+      if (el.validity && el.validity.badInput) return label + "は実在する日付を入力してください。";
+      if (el.value === "") return label + "を入力してください。";
+      if (!isValidDateStr(el.value)) return label + "は1900年〜2200年の実在する日付を入力してください。";
+      return null;
+    }
+    var errStart = one(startEl, "開始日"), errEnd = one(endEl, "終了日");
+    if (errStart || errEnd) return { error: [errStart, errEnd].filter(Boolean).join(""), start: !!errStart, end: !!errEnd };
+    if (isFuture(endEl.value)) return { error: "終了日に未来の日付は指定できません。", end: true };
+    if (startEl.value > endEl.value) return { error: "開始日が終了日より後になっています。", start: true, end: true };
+    return {};
+  }
+
+  function applyRange() {
+    checkToday();
+    var s = $("range-start"), e = $("range-end");
+    var res = checkRange(s, e);
+    s.setAttribute("aria-invalid", String(!!res.start));
+    e.setAttribute("aria-invalid", String(!!res.end));
+    if (res.error) {
+      setMsg("range-msg", res.error + "集計の条件は変えていません。", true);
+      (res.start ? s : e).focus();
+      return;
+    }
+    var start = s.value, end = e.value;
+    if (commit(function (d) { d.settings.stats = { mode: "range", start: start, end: end }; }, "この期間で集計しました")) {
+      setMsg("range-msg", "", false);
+    } else {
+      setMsg("range-msg", "条件を保存できなかったため、集計の条件は変えていません。", true);
+    }
+  }
+
+  // 入力欄を、適用済みの期間（なければ今月1日〜今日）に合わせる
+  function fillRangeForm() {
+    var st = state.settings.stats;
+    $("range-start").value = st.start || today.slice(0, 8) + "01";
+    $("range-end").value = st.end || today;
+    $("range-start").removeAttribute("aria-invalid");
+    $("range-end").removeAttribute("aria-invalid");
+    setMsg("range-msg", "", false);
+  }
+
+  // 保存されている日付だけを1回たどり、全目標分をまとめて数える（両端の日を含む）
+  function aggregate(records, from, to) {
+    var result = dict();
+    Object.keys(records).forEach(function (date) {
+      if (date < from || date > to) return;
+      var day = records[date];
+      Object.keys(day).forEach(function (gid) {
+        if (day[gid].state !== "recorded") return;
+        var r = result[gid] || (result[gid] = { ok: 0, ng: 0 });
+        day[gid].items.forEach(function (it) { r[it.result]++; });
+      });
+    });
+    return result;
   }
 
   /* =========================================================
    * 描画
    * ========================================================= */
+  /*
+   * 前回と同じ内容の部分は作り直さない。
+   * これにより、記録しても検索・詳細の開閉・スクロール・フォーカスが失われない。
+   */
+  var drawn = dict();
+  function unchanged(key, signature) {
+    var sig = JSON.stringify(signature);
+    if (drawn[key] === sig) return true;
+    drawn[key] = sig;
+    return false;
+  }
+
   function renderAll() {
     renderHeader();
     renderLegend();
@@ -743,6 +1084,29 @@
     renderStats();
     if (openDate && $("day-dialog").open) renderDayPanel();
     if ($("settings-dialog").open) renderSettings();
+    if ($("pick-dialog").open) renderPick();
+  }
+
+  function goalKey() { return state.goals.map(function (g) { return [g.id, g.name]; }); }
+
+  function numberedName(no, name) { return [h("span", { class: "num", text: String(no) }), name]; }
+
+  // 検索欄で一覧を絞り込む。行を隠すだけで、記録や並び順には触れない
+  function applySearch(prefix, listId) {
+    var box = $(prefix + "-search-box"), input = $(prefix + "-search");
+    var n = state.goals.length;
+    box.hidden = n < SEARCH_MIN;
+    if (box.hidden) input.value = "";
+    var q = searchKey(input.value);
+    var hit = 0;
+    Array.from($(listId).children).forEach(function (row) {
+      var show = q === "" || (row.dataset.search || "").indexOf(q) >= 0;
+      row.hidden = !show;
+      if (show) hit++;
+    });
+    var text = q === "" ? "" : hit === 0 ? "一致する目標がありません（" + n + "件中）" : n + "件中 " + hit + "件が一致";
+    if ($(prefix + "-search-msg").textContent !== text) $(prefix + "-search-msg").textContent = text;
+    return q !== "";
   }
 
   function renderHeader() {
@@ -753,10 +1117,18 @@
   }
 
   function renderLegend() {
-    var ol = $("legend-goals");
-    ol.textContent = "";
+    var ids = calendarGoalIds(), n = state.goals.length;
+    if (unchanged("legend", [goalKey(), ids])) return;
+    $("legend-head").hidden = n === 0;
+    $("pick-empty").hidden = n === 0 || ids.length > 0;
+    $("calendar-count").textContent = ids.length === n
+      ? "全" + n + "件を表示"
+      : n + "件中 " + ids.length + "件を表示";
+    var list = $("legend-goals");
+    list.textContent = "";
     state.goals.forEach(function (g, i) {
-      ol.appendChild(h("li", null, [h("span", { class: "num", text: (i + 1) + "：" }), g.name]));
+      if (ids.indexOf(g.id) < 0) return;
+      list.appendChild(h("li", null, [h("span", { class: "num", text: (i + 1) + "：" }), g.name]));
     });
   }
 
@@ -773,76 +1145,110 @@
 
   function renderCalendar() {
     var box = $("calendar-days");
-    box.textContent = "";
-    var first = weekdayOf(viewYear, viewMonth, 1);
-    var offset = (first + 6) % 7; // 月曜始まり
-    var total = daysInMonth(viewYear, viewMonth);
-    var cells = Math.ceil((offset + total) / 7) * 7;
+    var ids = calendarGoalIds();
+    var shown = [];
+    state.goals.forEach(function (g, i) { if (ids.indexOf(g.id) >= 0) shown.push({ id: g.id, name: g.name, no: i + 1 }); });
 
-    for (var i = 0; i < cells; i++) {
-      var dayNum = i - offset + 1;
-      if (dayNum < 1 || dayNum > total) {
-        box.appendChild(h("div", { class: "day outside", "aria-hidden": "true" }));
-        continue;
+    // 月・日付・表示する目標が変わったときだけ、全部の日を作り直す
+    if (!unchanged("calendar", [viewYear, viewMonth, today, shown])) {
+      box.textContent = "";
+      box.className = "days" + (shown.some(function (g) { return g.no >= 10; }) ? " wide-num" : "");
+      var offset = (weekdayOf(viewYear, viewMonth, 1) + 6) % 7; // 月曜始まり
+      var total = daysInMonth(viewYear, viewMonth);
+      var cells = Math.ceil((offset + total) / 7) * 7;
+      for (var i = 0; i < cells; i++) {
+        var dayNum = i - offset + 1;
+        if (dayNum < 1 || dayNum > total) {
+          box.appendChild(h("div", { class: "day outside", "aria-hidden": "true" }));
+          continue;
+        }
+        var ds = dateStr(viewYear, viewMonth, dayNum);
+        var wd = weekdayOf(viewYear, viewMonth, dayNum);
+        box.appendChild(h("button", {
+          type: "button",
+          class: "day" + (isFuture(ds) ? " future" : "") + (ds === today ? " today" : "") + (wd === 6 ? " sat" : "") + (wd === 0 ? " sun" : ""),
+          "aria-current": ds === today ? "date" : null,
+          disabled: isFuture(ds),
+          dataset: { date: ds }
+        }));
       }
-      var ds = dateStr(viewYear, viewMonth, dayNum);
-      var wd = weekdayOf(viewYear, viewMonth, dayNum);
-      var future = isFuture(ds);
-      var isToday = ds === today;
-      var cls = "day" + (future ? " future" : "") + (isToday ? " today" : "") + (wd === 6 ? " sat" : "") + (wd === 0 ? " sun" : "");
-
-      var labelParts = [viewMonth + "月" + dayNum + "日 " + WEEKDAYS[wd] + "曜日" + (isToday ? "、今日" : "")];
-      var content = [h("span", { class: "day-num", text: String(dayNum) })];
-      if (future) {
-        labelParts.push("未来の日付のため入力できません");
-      } else {
-        state.goals.forEach(function (g, gi) {
-          var m = entryMarks(getEntry(state, ds, g.id));
-          var line = [h("span", { class: "gnum", text: String(gi + 1) })];
-          m.marks.forEach(function (x) { line.push(h("span", { class: "mk " + x.cls, text: x.ch })); });
-          if (m.rest > 0) line.push(h("span", { class: "more", text: "＋" + m.rest }));
-          content.push(h("span", { class: "goal-line" }, line));
-          labelParts.push(g.name + "：" + m.label);
-        });
-      }
-      var btn = h("button", {
-        type: "button",
-        class: cls,
-        "aria-label": labelParts.join("。"),
-        "aria-current": isToday ? "date" : null,
-        disabled: future,
-        dataset: { date: ds }
-      }, content);
-      Array.from(btn.children).forEach(function (c) { c.setAttribute("aria-hidden", "true"); });
-      box.appendChild(btn);
     }
+
+    // それ以外は、記録が変わった日の中身だけを差し替える
+    Array.from(box.querySelectorAll(".day[data-date]")).forEach(function (btn) {
+      var ds = btn.dataset.date;
+      var entries = isFuture(ds) ? [] : shown.map(function (g) { return getEntry(state, ds, g.id); });
+      var sig = JSON.stringify(entries);
+      if (btn.drawnEntries === sig) return;
+      btn.drawnEntries = sig;
+      fillDayCell(btn, ds, shown, entries);
+    });
   }
 
-  function renderStats() {
-    var box = $("stats-cards");
-    box.textContent = "";
-    if (state.goals.length === 0) {
-      box.appendChild(h("p", { class: "hint", text: "目標を作成すると、ここに目標ごとの達成率が表示されます。" }));
-      return;
-    }
-    var prefix = viewYear + "-" + pad2(viewMonth) + "-";
-    state.goals.forEach(function (g, i) {
-      var ok = 0, all = 0;
-      Object.keys(state.records).forEach(function (date) {
-        if (date.indexOf(prefix) !== 0) return;
-        var e = state.records[date][g.id];
-        if (!e || e.state !== "recorded") return;
-        e.items.forEach(function (it) { all++; if (it.result === "ok") ok++; });
-      });
-      var rate = all === 0 ? null : Math.round((ok / all) * 100);
-      box.appendChild(h("div", { class: "stat-card" }, [
-        h("p", { class: "stat-name" }, [h("span", { class: "num", text: String(i + 1) }), g.name]),
-        rate === null
-          ? h("p", { class: "stat-rate na", text: "未集計" })
-          : h("p", { class: "stat-rate", text: rate + "％" }),
-        h("p", { class: "stat-detail", text: rate === null ? "◯×の記録なし" : "（" + ok + "回／" + all + "回）" })
-      ]));
+  function fillDayCell(btn, ds, shown, entries) {
+    var p = parseDate(ds);
+    var label = [p.m + "月" + p.d + "日 " + WEEKDAYS[weekdayOf(p.y, p.m, p.d)] + "曜日" + (ds === today ? "、今日" : "")];
+    btn.textContent = "";
+    btn.appendChild(h("span", { class: "day-num", "aria-hidden": "true", text: String(p.d) }));
+    if (isFuture(ds)) label.push("未来の日付のため入力できません");
+    entries.forEach(function (entry, i) {
+      var m = entryMarks(entry);
+      var line = [h("span", { class: "gnum", text: String(shown[i].no) })];
+      m.marks.forEach(function (x) { line.push(h("span", { class: "mk " + x.cls, text: x.ch })); });
+      if (m.rest > 0) line.push(h("span", { class: "more", text: "＋" + m.rest }));
+      btn.appendChild(h("span", { class: "goal-line", "aria-hidden": "true" }, line));
+      label.push(shown[i].name + "：" + m.label);
     });
+    btn.setAttribute("aria-label", label.join("。"));
+  }
+
+  /* ---------- 達成率 ---------- */
+  function renderStats() {
+    var st = state.settings.stats;
+    $("mode-month").checked = statsMode === "month";
+    $("mode-range").checked = statsMode === "range";
+    $("range-form").hidden = statsMode !== "range";
+    $("range-end").max = today;
+    $("range-start").max = today;
+
+    var from, to, text;
+    if (st.mode === "range") {
+      from = st.start; to = st.end;
+      text = "集計中：" + formatDateJa(from) + (from === to ? " の1日間" : " 〜 " + formatDateJa(to));
+    } else {
+      from = dateStr(viewYear, viewMonth, 1);
+      to = dateStr(viewYear, viewMonth, daysInMonth(viewYear, viewMonth));
+      text = "集計中：" + viewYear + "年" + viewMonth + "月（カレンダーの月）";
+    }
+    // 画面の入力と、実際に集計している条件が違うことを知らせる
+    var pending = statsMode === "range" &&
+      (st.mode !== "range" || $("range-start").value !== st.start || $("range-end").value !== st.end);
+    $("range-pending").hidden = !pending;
+    if ($("stats-applied").textContent !== text) $("stats-applied").textContent = text;
+
+    var sums = aggregate(state.records, from, to);
+    if (!unchanged("stats", [goalKey(), sums])) {
+      var list = $("stats-list");
+      list.textContent = "";
+      if (state.goals.length === 0) {
+        list.appendChild(h("li", { class: "hint", text: "目標を作成すると、ここに目標ごとの達成率が表示されます。" }));
+      }
+      state.goals.forEach(function (g, i) {
+        var r = sums[g.id] || { ok: 0, ng: 0 };
+        var all = r.ok + r.ng;
+        list.appendChild(h("li", { class: "stat-row", dataset: { goal: g.id, search: searchKey(g.name) } }, [
+          h("span", { class: "stat-name" }, numberedName(i + 1, g.name)),
+          h("span", { class: "stat-detail" }, all === 0 ? [h("span", { text: "◯×の記録なし" })] : [
+            h("span", { text: r.ok + "／" + all + "件" }),
+            h("span", { text: "◯" + r.ok + "・×" + r.ng })
+          ]),
+          all === 0
+            ? h("span", { class: "stat-rate na", text: "未集計" })
+            : h("span", { class: "stat-rate", text: Math.round((r.ok / all) * 100) + "％" })
+        ]));
+      });
+    }
+    applySearch("stats", "stats-list");
   }
 
   /* ---------- 入力パネル ---------- */
@@ -850,86 +1256,138 @@
     if (!isValidDateStr(date) || isFuture(date)) return;
     if (pendingMigration) { askMigration(); return; }
     openDate = date;
+    dayExpanded.clear();
+    $("day-search").value = "";
+    delete drawn.day;
     renderDayPanel();
     openDialog($("day-dialog"), document.querySelector('.day[data-date="' + date + '"]') || document.activeElement);
-    var closeBtn = $("day-dialog").querySelector("[data-close]");
-    closeBtn.focus();
+    $("day-dialog-body").scrollTop = 0;
+    $("day-dialog").querySelector("[data-close]").focus();
+  }
+
+  function stateText(e) {
+    if (!e) return " 未入力";
+    return e.state === "none" ? " 実施機会なし" : "（" + e.items.length + "件）";
   }
 
   function renderDayPanel() {
-    var date = openDate;
-    var body = $("day-dialog-body");
-    var scroll = body.scrollTop;
+    var date = openDate, future = isFuture(date), n = state.goals.length;
     $("day-dialog-title").textContent = formatDateJa(date) + (date === today ? " 今日" : "");
-    body.textContent = "";
-    var future = isFuture(date);
+    $("day-tools").hidden = n === 0;
+    $("day-list").hidden = n === 0;
+    $("day-note").hidden = n === 0;
+    $("day-empty").hidden = n > 0;
 
-    if (future) body.appendChild(h("p", { class: "none-note", text: "未来の日付には入力できません。" }));
-    if (state.goals.length === 0) {
-      body.appendChild(h("p", { text: "目標がありません。設定から目標を作成してください。" }));
-      body.appendChild(h("button", { type: "button", class: "btn btn-primary", text: "設定を開く", onclick: function () { closeDialog($("day-dialog")); openSettings(true); } }));
-      return;
+    // 日付や目標の構成が変わったときだけ、行そのものを作り直す
+    if (!unchanged("day", [date, future, goalKey()])) {
+      var body = $("day-dialog-body"), scroll = body.scrollTop;
+      var list = $("day-list");
+      list.textContent = "";
+      state.goals.forEach(function (g, i) { list.appendChild(buildDayRow(date, g, i + 1, future)); });
+      body.scrollTop = scroll;
     }
 
-    state.goals.forEach(function (g, gi) {
+    var done = 0;
+    state.goals.forEach(function (g, i) {
       var e = getEntry(state, date, g.id);
-      var stateText = !e ? "未入力" : e.state === "none" ? "実施機会なし" : "記録済み " + e.items.length + "件";
-      var block = h("section", { class: "goal-block", "aria-labelledby": "gb-" + g.id }, [
-        h("div", { class: "goal-block-head" }, [
-          h("h3", { id: "gb-" + g.id }, [h("span", { class: "num", text: String(gi + 1) }), g.name]),
-          h("span", { class: "goal-state", text: stateText })
-        ])
-      ]);
-
-      if (e && e.state === "recorded") {
-        var ol = h("ol", { class: "items", "aria-label": g.name + "の記録" });
-        e.items.forEach(function (it, idx) {
-          var no = idx + 1;
-          ol.appendChild(h("li", { class: "item" }, [
-            h("span", { class: "item-no", "aria-hidden": "true", text: no + "件目" }),
-            h("button", {
-              type: "button",
-              class: "item-toggle " + it.result,
-              "aria-label": g.name + " " + no + "件目：" + WORD[it.result] + "。タップで" + (it.result === "ok" ? WORD.ng : WORD.ok) + "に変更",
-              dataset: { key: "toggle-" + it.id },
-              disabled: future,
-              onclick: function () { toggleItem(date, g.id, it.id); focusPanelKey("toggle-" + it.id); },
-              text: MARK[it.result] + " " + WORD[it.result]
-            }),
-            h("button", {
-              type: "button",
-              class: "item-del",
-              "aria-label": g.name + " " + no + "件目（" + WORD[it.result] + "）を削除",
-              dataset: { key: "del-" + it.id },
-              disabled: future,
-              onclick: function () { deleteItem(date, g.id, it.id); focusPanelKey("add-ok-" + g.id); },
-              text: "削除"
-            })
-          ]));
-        });
-        block.appendChild(ol);
-      } else if (e && e.state === "none") {
-        block.appendChild(h("p", { class: "none-note", text: MARK.none + " 実施機会なし" }));
-      } else {
-        block.appendChild(h("p", { class: "none-note", text: MARK.unset + " 未入力" }));
-      }
-
-      block.appendChild(h("div", { class: "btn-row" }, [
-        h("button", { type: "button", class: "btn btn-ok", disabled: future, "aria-label": g.name + "：◯（達成）を追加", dataset: { key: "add-ok-" + g.id },
-          onclick: function () { addItem(date, g.id, "ok"); focusPanelKey("add-ok-" + g.id); }, text: "◯を追加" }),
-        h("button", { type: "button", class: "btn btn-ng", disabled: future, "aria-label": g.name + "：×（未達成）を追加", dataset: { key: "add-ng-" + g.id },
-          onclick: function () { addItem(date, g.id, "ng"); focusPanelKey("add-ng-" + g.id); }, text: "×を追加" })
-      ]));
-      block.appendChild(h("div", { class: "btn-row" }, [
-        h("button", { type: "button", class: "btn btn-small", disabled: future || (e && e.state === "none"), "aria-label": g.name + "：実施機会なしにする", dataset: { key: "none-" + g.id },
-          onclick: function () { setNone(date, g.id, g.name); }, text: "実施機会なし" }),
-        h("button", { type: "button", class: "btn btn-small", disabled: future || !e, "aria-label": g.name + "：未入力に戻す", dataset: { key: "clear-" + g.id },
-          onclick: function () { clearEntry(date, g.id, g.name); }, text: "未入力に戻す" })
-      ]));
-      body.appendChild(block);
+      if (e) done++;
+      updateDayRow($("day-list").children[i], date, g, e, future);
     });
-    body.appendChild(h("p", { class: "save-note", text: "変更は自動で保存されます。" }));
-    body.scrollTop = scroll;
+    $("day-progress").textContent = future
+      ? "未来の日付には入力できません。"
+      : "入力済み " + done + "／" + n + "件（実施機会なしを含む）";
+    applySearch("day", "day-list");
+  }
+
+  function buildDayRow(date, g, no, future) {
+    var detailId = "day-detail-" + g.id;
+    var open = dayExpanded.has(g.id);
+    var detail = h("div", { class: "day-row-detail", id: detailId, hidden: !open });
+    var toggle = h("button", {
+      type: "button", class: "day-row-toggle", "aria-expanded": String(open), "aria-controls": detailId, dataset: { key: "open-" + g.id },
+      onclick: function () {
+        var show = !dayExpanded.has(g.id);
+        if (show) dayExpanded.add(g.id); else dayExpanded.delete(g.id);
+        detail.hidden = !show;
+        toggle.setAttribute("aria-expanded", String(show));
+      }
+    }, [
+      h("span", { class: "chevron", "aria-hidden": "true", text: "›" }),
+      h("span", { class: "day-row-text" }, [
+        h("span", { class: "day-row-name" }, numberedName(no, g.name)),
+        h("span", { class: "day-row-state" })
+      ])
+    ]);
+    function addButton(result) {
+      return h("button", {
+        type: "button", class: "btn btn-add btn-" + result, disabled: future,
+        "aria-label": g.name + "：" + MARK[result] + "（" + WORD[result] + "）を追加",
+        dataset: { key: "add-" + result + "-" + g.id },
+        text: "＋" + MARK[result],
+        onclick: function () { addItem(date, g.id, result); }
+      });
+    }
+    return h("li", { class: "day-row", dataset: { goal: g.id, search: searchKey(g.name) } }, [
+      h("div", { class: "day-row-main" }, [toggle, addButton("ok"), addButton("ng")]),
+      detail
+    ]);
+  }
+
+  // 1つの目標の状態と詳細だけを更新する。追加ボタンや検索欄には触れない
+  function updateDayRow(row, date, g, e, future) {
+    var sig = JSON.stringify(e);
+    if (row.drawnEntry === sig) return;
+    row.drawnEntry = sig;
+
+    var stateEl = row.querySelector(".day-row-state");
+    stateEl.textContent = "";
+    var m = entryMarks(e);
+    m.marks.forEach(function (x) { stateEl.appendChild(h("span", { class: "mk " + x.cls, "aria-hidden": "true", text: x.ch })); });
+    if (m.rest > 0) stateEl.appendChild(h("span", { "aria-hidden": "true", text: "＋" + m.rest }));
+    stateEl.appendChild(document.createTextNode(stateText(e)));
+
+    var detail = row.querySelector(".day-row-detail");
+    var focused = detail.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+    detail.textContent = "";
+    if (e && e.state === "recorded") {
+      var ol = h("ol", { class: "items", "aria-label": g.name + "の記録" });
+      e.items.forEach(function (it, idx) {
+        var no = idx + 1;
+        var next = e.items[idx + 1] || e.items[idx - 1];
+        ol.appendChild(h("li", { class: "item" }, [
+          h("span", { class: "item-no", "aria-hidden": "true", text: no + "件目" }),
+          h("button", {
+            type: "button",
+            class: "item-toggle " + it.result,
+            "aria-label": g.name + " " + no + "件目：" + WORD[it.result] + "。タップで" + (it.result === "ok" ? WORD.ng : WORD.ok) + "に変更",
+            dataset: { key: "toggle-" + it.id },
+            disabled: future,
+            onclick: function () { toggleItem(date, g.id, it.id); },
+            text: MARK[it.result] + " " + WORD[it.result]
+          }),
+          h("button", {
+            type: "button",
+            class: "item-del",
+            "aria-label": g.name + " " + no + "件目（" + WORD[it.result] + "）を削除",
+            dataset: { key: "del-" + it.id },
+            disabled: future,
+            onclick: function () {
+              deleteItem(date, g.id, it.id);
+              focusPanelKey("del-" + it.id, next ? "del-" + next.id : "add-ok-" + g.id);
+            },
+            text: "削除"
+          })
+        ]));
+      });
+      detail.appendChild(ol);
+    }
+    detail.appendChild(h("div", { class: "btn-row" }, [
+      h("button", { type: "button", class: "btn btn-small", disabled: future || (e && e.state === "none"), "aria-label": g.name + "：実施機会なしにする", dataset: { key: "none-" + g.id },
+        onclick: function () { setNone(date, g.id, g.name); }, text: "実施機会なし" }),
+      h("button", { type: "button", class: "btn btn-small", disabled: future || !e, "aria-label": g.name + "：未入力に戻す", dataset: { key: "clear-" + g.id },
+        onclick: function () { clearEntry(date, g.id, g.name); }, text: "未入力に戻す" })
+    ]));
+    if (focused) focusPanelKey(focused, "add-ok-" + g.id);
   }
 
   // 再描画後にフォーカスを戻す（使えない場合は代わりのボタンへ）
@@ -945,64 +1403,138 @@
   /* ---------- 設定画面 ---------- */
   function openSettings(focusAdd) {
     if (pendingMigration) { askMigration(); return; }
+    goalExpanded.clear();
+    renameDrafts.clear();
+    $("goal-search").value = "";
+    setMsg("add-goal-msg", "", false);
+    setMsg("backup-msg", "", false);
+    delete drawn.goals;
     renderSettings();
     openDialog($("settings-dialog"), document.activeElement);
-    if (focusAdd && state.goals.length < MAX_GOALS) $("new-goal-name").focus();
-    else $("settings-dialog").querySelector("[data-close]").focus();
+    $("settings-dialog").querySelector(".sheet-body").scrollTop = 0;
+    (focusAdd ? $("new-goal-name") : $("settings-dialog").querySelector("[data-close]")).focus();
   }
 
   function renderSettings() {
-    var list = $("goal-list");
-    list.textContent = "";
     var n = state.goals.length;
-    $("goal-count").textContent = "（" + n + "／" + MAX_GOALS + "）";
+    $("goal-count").textContent = "登録済み" + n + "件";
 
-    if (n === 0) {
-      list.appendChild(h("li", { class: "hint", text: "目標がありません。下の欄から作成してください。" }));
+    if (!unchanged("goals", goalKey())) {
+      var body = $("settings-dialog").querySelector(".sheet-body"), scroll = body.scrollTop;
+      var list = $("goal-list");
+      list.textContent = "";
+      state.goals.forEach(function (g, i) { list.appendChild(buildGoalRow(g, i, n)); });
+      body.scrollTop = scroll;
     }
-    state.goals.forEach(function (g, i) {
-      var inputId = "rename-input-" + g.id;
-      var msg = h("p", { class: "form-msg", "aria-live": "polite" });
-      var input = h("input", { type: "text", id: inputId, value: g.name, maxlength: "40", autocomplete: "off", enterkeyhint: "done" });
-      var renameBtn = h("button", { type: "button", class: "btn", dataset: { key: "rename-" + g.id }, "aria-label": "「" + g.name + "」の名前を変更", text: "変更",
-        onclick: function () { renameGoal(g.id, input.value, msg); } });
-      input.addEventListener("keydown", function (ev) {
-        if (ev.key === "Enter" && !ev.isComposing) { ev.preventDefault(); renameGoal(g.id, input.value, msg); }
-      });
-      list.appendChild(h("li", { class: "goal-row" }, [
-        h("label", { for: inputId, text: "目標 " + (i + 1) + " の名前" }),
-        h("div", { class: "row" }, [input, renameBtn]),
-        msg,
-        h("div", { class: "btn-row" }, [
-          h("button", { type: "button", class: "btn btn-small", disabled: i === 0, dataset: { key: "up-" + g.id }, "aria-label": "「" + g.name + "」を上へ移動", text: "↑ 上へ",
-            onclick: function () { moveGoal(g.id, -1); } }),
-          h("button", { type: "button", class: "btn btn-small", disabled: i === n - 1, dataset: { key: "down-" + g.id }, "aria-label": "「" + g.name + "」を下へ移動", text: "↓ 下へ",
-            onclick: function () { moveGoal(g.id, 1); } }),
-          h("button", { type: "button", class: "btn btn-small", dataset: { key: "del-" + g.id }, "aria-label": "「" + g.name + "」を削除", text: "削除",
-            onclick: function () { deleteGoal(g.id); } })
-        ])
-      ]));
-    });
 
-    var full = n >= MAX_GOALS;
-    $("new-goal-name").disabled = full;
-    $("btn-add-goal").disabled = full;
-    if (full) setMsg("add-goal-msg", "目標は最大" + MAX_GOALS + "個まで登録済みです。追加するには既存の目標を削除してください。", false);
-    else if ($("add-goal-msg").dataset.full === "1") setMsg("add-goal-msg", "", false);
-    $("add-goal-msg").dataset.full = full ? "1" : "";
+    // 検索で一部だけ見えているときは、1つずつの移動だと見えない目標と入れ替わるため止める
+    var searching = applySearch("goal", "goal-list");
+    $("goal-sort-note").hidden = !searching;
+    Array.from($("goal-list").children).forEach(function (row, i) {
+      row.querySelector('[data-key^="up-"]').disabled = searching || i === 0;
+      row.querySelector('[data-key^="down-"]').disabled = searching || i === n - 1;
+    });
 
     $("btn-share").hidden = !canShareFiles();
     $("settings-offline").textContent = swState.text;
+    $("settings-size").textContent = lastRaw === null ? "" :
+      "保存データの大きさ：約" + (lastRaw.length / 1048576).toFixed(2) + "MB。端末内に保存できる量には上限があります（多くのブラウザで5MB前後）。上限に達すると、保存できなかったことを画面でお知らせします。";
   }
 
-  function focusSettingsKey(key, message) {
+  function buildGoalRow(g, i, n) {
+    var inputId = "rename-input-" + g.id, posId = "pos-" + g.id, detailId = "goal-detail-" + g.id;
+    var open = goalExpanded.has(g.id);
+    var draft = renameDrafts.has(g.id) ? renameDrafts.get(g.id) : g.name;
+    var input = h("input", { type: "text", id: inputId, value: draft, maxlength: "40", autocomplete: "off", enterkeyhint: "done" });
+    input.addEventListener("input", function () { renameDrafts.set(g.id, input.value); });
+    input.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter" && !ev.isComposing) { ev.preventDefault(); renameGoal(g.id, input.value); }
+    });
+    var select = h("select", { id: posId }, state.goals.map(function (x, k) {
+      return h("option", { value: String(k), selected: k === i, text: (k + 1) + "番目" });
+    }));
+    var detail = h("div", { class: "goal-row-detail", id: detailId, hidden: !open }, [
+      h("label", { for: inputId, text: "名前" }),
+      h("div", { class: "row" }, [input,
+        h("button", { type: "button", class: "btn", dataset: { key: "rename-" + g.id }, "aria-label": "「" + g.name + "」の名前を変更", text: "変更",
+          onclick: function () { renameGoal(g.id, input.value); } })]),
+      h("label", { for: posId, text: "順番（全" + n + "件の中での位置）" }),
+      h("div", { class: "row" }, [select,
+        h("button", { type: "button", class: "btn", dataset: { key: "pos-" + g.id }, "aria-label": "「" + g.name + "」を選んだ順番へ移動", text: "移動",
+          onclick: function () { moveGoalTo(g.id, Number(select.value), "pos-" + g.id); } })]),
+      h("p", { class: "form-msg", "aria-live": "polite" }),
+      h("button", { type: "button", class: "btn btn-small btn-ng", dataset: { key: "del-" + g.id }, "aria-label": "「" + g.name + "」を削除", text: "この目標を削除",
+        onclick: function () { deleteGoal(g.id); } })
+    ]);
+    var edit = h("button", { type: "button", class: "btn btn-small btn-edit", "aria-expanded": String(open), "aria-controls": detailId, dataset: { key: "edit-" + g.id }, "aria-label": "「" + g.name + "」を編集", text: "編集",
+      onclick: function () {
+        var show = !goalExpanded.has(g.id);
+        if (show) goalExpanded.add(g.id); else goalExpanded.delete(g.id);
+        detail.hidden = !show;
+        edit.setAttribute("aria-expanded", String(show));
+      } });
+    return h("li", { class: "goal-row", dataset: { goal: g.id, search: searchKey(g.name) } }, [
+      h("div", { class: "goal-row-main" }, [
+        h("span", { class: "goal-row-name" }, numberedName(i + 1, g.name)),
+        h("button", { type: "button", class: "btn btn-icon", dataset: { key: "up-" + g.id }, "aria-label": "「" + g.name + "」を上へ移動", text: "↑",
+          onclick: function () { moveGoal(g.id, -1); } }),
+        h("button", { type: "button", class: "btn btn-icon", dataset: { key: "down-" + g.id }, "aria-label": "「" + g.name + "」を下へ移動", text: "↓",
+          onclick: function () { moveGoal(g.id, 1); } }),
+        edit
+      ]),
+      detail
+    ]);
+  }
+
+  function setRowMsg(goalId, text, cls) {
+    var row = document.querySelector('#goal-list .goal-row[data-goal="' + goalId + '"]');
+    if (!row) return;
+    var msg = row.querySelector(".form-msg");
+    msg.textContent = text;
+    msg.className = "form-msg" + (cls ? " " + cls : "");
+  }
+
+  function focusSettingsKey(key) {
     var el = document.querySelector('#goal-list [data-key="' + key + '"]');
     if (el && !el.disabled) el.focus();
-    if (message) {
-      var row = el && el.closest(".goal-row");
-      var msg = row && row.querySelector(".form-msg");
-      if (msg) { msg.textContent = message; msg.className = "form-msg ok"; }
+  }
+
+  /* ---------- カレンダーに表示する目標の選択 ---------- */
+  function openPick() {
+    if (pendingMigration) { askMigration(); return; }
+    $("pick-search").value = "";
+    renderPick();
+    openDialog($("pick-dialog"), $("btn-pick"));
+    $("pick-dialog").querySelector("[data-close]").focus();
+  }
+
+  function renderPick() {
+    var ids = calendarGoalIds();
+    var full = ids.length >= CALENDAR_MAX;
+    if (!unchanged("pick", goalKey())) {
+      var list = $("pick-list");
+      list.textContent = "";
+      state.goals.forEach(function (g, i) {
+        var box = h("input", { type: "checkbox" });
+        box.addEventListener("change", function () {
+          togglePick(g.id, box.checked);
+          renderPick(); // 保存できなかったときは、チェックを実際の状態に戻す
+        });
+        list.appendChild(h("li", { dataset: { goal: g.id, search: searchKey(g.name) } }, [
+          h("label", null, [box, h("span", null, numberedName(i + 1, g.name))])
+        ]));
+      });
     }
+    Array.from($("pick-list").children).forEach(function (row) {
+      var box = row.querySelector("input");
+      box.checked = ids.indexOf(row.dataset.goal) >= 0;
+      box.disabled = full && !box.checked;
+    });
+    $("pick-count").textContent = "登録済み" + state.goals.length + "件中 " + ids.length + "件を表示" +
+      (full && state.goals.length > CALENDAR_MAX ? "（最大です。ほかの目標を選ぶには、先にどれかを外してください）" : "（最大" + CALENDAR_MAX + "件まで選べます）");
+    $("btn-pick-auto").disabled = state.settings.calendarGoals === null;
+    $("btn-pick-clear").disabled = ids.length === 0;
+    applySearch("pick", "pick-list");
   }
 
   function setMsg(id, text, isError) {
@@ -1030,7 +1562,7 @@
     if (dlg.id === "day-dialog") {
       var date = openDate;
       openDate = null;
-      // 再描画で日付ボタンが作り直されているため、日付で探してフォーカスを戻す
+      // 再描画で日付ボタンが作り直されることがあるため、日付で探してフォーカスを戻す
       var cell = date && document.querySelector('.day[data-date="' + date + '"]');
       if (cell && !cell.disabled) { cell.focus(); return; }
     }
@@ -1038,6 +1570,7 @@
     returnFocus.delete(dlg);
     if (back && document.contains(back) && !back.disabled) back.focus();
     else if (dlg.id === "settings-dialog") $("btn-settings").focus();
+    else if (dlg.id === "pick-dialog") $("btn-pick").focus();
   }
 
   var confirmResolve = null;
@@ -1046,7 +1579,7 @@
     $("confirm-title").textContent = opt.title;
     var msg = $("confirm-message");
     msg.textContent = "";
-    (opt.lines || []).forEach(function (l) { msg.appendChild(h("p", { text: l })); });
+    (opt.lines || []).filter(Boolean).forEach(function (l) { msg.appendChild(h("p", { text: l })); });
     var okBtn = $("confirm-ok");
     okBtn.textContent = opt.okLabel || "OK";
     okBtn.className = "btn " + (opt.danger ? "btn-danger" : "btn-primary");
@@ -1095,18 +1628,37 @@
   function checkToday() {
     var t = todayStr();
     if (t === today) return;
+    // 期間を一度も適用していなければ、入力欄の初期値も新しい日付に合わせる
+    var refill = state.settings.stats.start === null && $("range-end").value === today;
     var wasViewingCurrent = (function () { var p = parseDate(today); return p.y === viewYear && p.m === viewMonth; })();
     today = t;
     if (wasViewingCurrent && !$("day-dialog").open) {
       var p = parseDate(today);
       viewYear = p.y; viewMonth = p.m;
     }
+    if (refill) fillRangeForm();
     renderAll();
+  }
+
+  // アプリに戻ってきたとき：日付、別画面での変更、アプリの更新を確認する
+  var lastUpdateCheck = Date.now();
+  function onResume() {
+    if (document.hidden) return;
+    checkToday();
+    if (!(block && block.unavailable)) {
+      try { syncIfChanged(); } catch (e) { /* 読めないときは次の保存で知らせる */ }
+      checkLegacy();
+    }
+    if (swReg && Date.now() - lastUpdateCheck > 60 * 60 * 1000) {
+      lastUpdateCheck = Date.now();
+      swReg.update().catch(function () { /* オフラインなら何もしない */ });
+    }
   }
 
   /* =========================================================
    * Service Worker（オフライン対応）
    * ========================================================= */
+  var swReg = null;
   function setOffline(text, cls) {
     swState = { text: text, cls: cls };
     var el = $("offline-status");
@@ -1182,6 +1734,7 @@
     var hadController = !!navigator.serviceWorker.controller;
 
     navigator.serviceWorker.register("./sw.js", { scope: "./" }).then(function (reg) {
+      swReg = reg;
       if (reg.installing) watchInstalling(reg, reg.installing);
       if (reg.waiting && navigator.serviceWorker.controller) showUpdateBanner(reg);
       reg.addEventListener("updatefound", function () { if (reg.installing) watchInstalling(reg, reg.installing); });
@@ -1215,6 +1768,26 @@
     });
     $("btn-settings").addEventListener("click", function () { openSettings(false); });
     $("btn-create-goal").addEventListener("click", function () { openSettings(true); });
+    $("btn-day-settings").addEventListener("click", function () { closeDialog($("day-dialog")); openSettings(true); });
+
+    $("btn-pick").addEventListener("click", openPick);
+    $("btn-pick-auto").addEventListener("click", function () { setCalendarGoals(null, "先頭の5件を表示します"); });
+    $("btn-pick-clear").addEventListener("click", function () { setCalendarGoals([], "すべて外しました（記録は残っています）"); });
+
+    $("mode-month").addEventListener("change", function () { chooseStatsMode("month"); });
+    $("mode-range").addEventListener("change", function () { chooseStatsMode("range"); });
+    $("range-form").addEventListener("submit", function (ev) { ev.preventDefault(); applyRange(); });
+    ["range-start", "range-end"].forEach(function (id) {
+      $(id).addEventListener("input", function () { setMsg("range-msg", "", false); renderStats(); });
+    });
+
+    $("day-search").addEventListener("input", function () { applySearch("day", "day-list"); });
+    $("pick-search").addEventListener("input", function () { applySearch("pick", "pick-list"); });
+    $("stats-search").addEventListener("input", function () { applySearch("stats", "stats-list"); });
+    $("goal-search").addEventListener("input", renderSettings);
+    Array.from(document.querySelectorAll("[data-jump]")).forEach(function (b) {
+      b.addEventListener("click", function () { $(b.dataset.jump).scrollIntoView(); $(b.dataset.jump).focus({ preventScroll: true }); });
+    });
 
     $("calendar-days").addEventListener("click", function (ev) {
       var btn = ev.target.closest(".day[data-date]");
@@ -1225,8 +1798,7 @@
       ev.preventDefault();
       if (addGoal($("new-goal-name").value)) {
         $("new-goal-name").value = "";
-        if (state.goals.length < MAX_GOALS) $("new-goal-name").focus();
-        else $("settings-dialog").querySelector("[data-close]").focus();
+        $("new-goal-name").focus();
       }
     });
 
@@ -1239,7 +1811,7 @@
       importFile(f);
     });
 
-    ["day-dialog", "settings-dialog"].forEach(function (id) {
+    ["day-dialog", "settings-dialog", "pick-dialog"].forEach(function (id) {
       var dlg = $(id);
       dlg.querySelector("[data-close]").addEventListener("click", function () { closeDialog(dlg); });
       dlg.addEventListener("close", function () { onDialogClosed(dlg); });
@@ -1259,27 +1831,29 @@
       if (confirmResolve) { var r = confirmResolve; confirmResolve = null; r(false); }
     });
 
-    document.addEventListener("visibilitychange", function () { if (!document.hidden) checkToday(); });
-    window.addEventListener("focus", checkToday);
-    window.addEventListener("pageshow", checkToday);
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("focus", onResume);
+    window.addEventListener("pageshow", onResume);
     setInterval(checkToday, 30000);
 
-    // 別タブで変更された場合に反映する
+    // 別タブで変更された場合に反映する（key が null のときは、保存領域全体が消された）
     window.addEventListener("storage", function (ev) {
-      if (ev.key !== STORAGE_KEY || ev.newValue === null || storageBlocked) return;
-      try {
-        var v = validateData(JSON.parse(ev.newValue));
-        if (v.ok) { state = v.data; renderAll(); }
-      } catch (e) { /* 読めない変更は無視（データは触らない） */ }
+      if (block && block.unavailable) return;
+      if (ev.key === STORAGE_KEY || ev.key === null) syncIfChanged();
+      if (ev.key === V1_STORAGE_KEY) checkLegacy();
     });
   }
 
   function init() {
     var p = parseDate(today);
     viewYear = p.y; viewMonth = p.m;
-    bindEvents();
+    state = emptyData();
     loadInitial();
+    bindEvents();
+    statsMode = state.settings.stats.mode;
+    fillRangeForm();
     renderAll();
+    checkLegacy();
     setupServiceWorker();
     if (pendingMigration) askMigration();
   }

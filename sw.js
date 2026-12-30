@@ -2,13 +2,13 @@
  * 目標達成記録 Service Worker
  *
  * アプリのファイル（index.html, app.js など）を変更して公開するときは、
- * 必ず下の CACHE_VERSION の数字を1つ上げてください（例: "v1" → "v2"）。
+ * 必ず下の CACHE_VERSION の数字を1つ上げてください（例: "v2" → "v3"）。
  * 上げ忘れると、iPhoneに古いファイルが残ったままになります。
  *
  * このファイルが扱うのは「アプリのファイルのキャッシュ」だけです。
  * 記録（localStorage）には一切触れません。
  */
-var CACHE_VERSION = "v1";
+var CACHE_VERSION = "v2";
 
 // 同じドメイン（username.github.io）の別プロジェクトと名前がぶつからないよう、
 // 公開場所（scope）をキャッシュ名に含めます。
@@ -67,13 +67,14 @@ self.addEventListener("activate", function (event) {
 self.addEventListener("message", function (event) {
   var data = event.data || {};
   if (data.type === "SKIP_WAITING") {
-    self.skipWaiting();
+    event.waitUntil(self.skipWaiting());
     return;
   }
   if (data.type === "CHECK_CACHE") {
     var port = event.ports && event.ports[0];
     if (!port) return;
-    caches.open(CACHE_NAME).then(function (cache) {
+    // 確認が終わるまで Service Worker が止められないように waitUntil で待つ
+    event.waitUntil(caches.open(CACHE_NAME).then(function (cache) {
       return Promise.all(PRECACHE_FILES.map(function (p) {
         return cache.match(absolute(p)).then(function (res) { return res && res.ok ? null : p; });
       }));
@@ -82,7 +83,7 @@ self.addEventListener("message", function (event) {
       port.postMessage({ ok: missing.length === 0, missing: missing, version: CACHE_VERSION });
     }).catch(function (err) {
       port.postMessage({ ok: false, missing: ["（確認エラー: " + String(err) + "）"], version: CACHE_VERSION });
-    });
+    }));
   }
 });
 
